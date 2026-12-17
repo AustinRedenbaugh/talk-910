@@ -3,6 +3,7 @@
 
 Controls (in this terminal):
   Enter        start talking; Enter again to send
+  Ctrl+Shift+V while listening: attach a paste (sent two lines below your words; Ctrl+U drops it)
   Enter        while Claude is speaking: stop it and talk
   c3 + Enter   copy block 3 to the clipboard (c alone = latest block)
   t + Enter    type a message instead
@@ -70,17 +71,74 @@ def load_stt(name):
     from faster_whisper import WhisperModel
     return WhisperModel(name, device="cpu", compute_type="int8")
 
+PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
+
+def show_paste(paste):
+    """A short framed preview, so a long paste does not flood the terminal."""
+    lines = paste.splitlines()
+    say("dim", f"  ┌─ pasted {len(lines)} line{'s' if len(lines) != 1 else ''}, {len(paste)} chars")
+    for l in lines[:3]: say("dim", f"  │ {l[:100]}")
+    if len(lines) > 3: say("dim", f"  │ … {len(lines) - 3} more")
+    say("dim", "  └─")
+
+def _paste_text(b): return b.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+
 def record_until_enter():
+    """Record until Enter. Anything pasted meanwhile (Ctrl+Shift+V) is collected, not sent:
+    bracketed paste keeps its newlines from counting as Enter. Ctrl+U drops the paste.
+    Returns (wav, pasted_text)."""
+    import termios, tty
     wav = os.path.join(TMP, "in.wav")
     if os.path.exists(wav): os.remove(wav)
     p = subprocess.Popen(["pw-record", "--rate", "16000", "--channels", "1", wav], start_new_session=True,
                          stderr=subprocess.DEVNULL)
-    say("yl", "● Listening… press Enter to send", end="")
+    prompt = "● Listening… paste any time · Enter to send"
+    say("yl", prompt, end="")
     t0 = time.time()
-    sys.stdin.readline()
-    p.send_signal(signal.SIGINT); p.wait(timeout=5)
+    fd = sys.stdin.fileno(); saved = termios.tcgetattr(fd)
+    pastes, buf, cur = [], b"", None  # cur is the paste being received, None outside one
+    try:
+        tty.setcbreak(fd)  # keystrokes arrive at once, unechoed; Ctrl+C still works
+        sys.stdout.write("\x1b[?2004h"); sys.stdout.flush()
+        done = False
+        while not done:
+            chunk = os.read(fd, 65536)
+            if not chunk: break
+            buf += chunk
+            got = False
+            while buf and not done:
+                if cur is not None:
+                    i = buf.find(PASTE_END)
+                    if i < 0:  # keep a possible partial end marker for the next read
+                        keep = max(0, len(buf) - len(PASTE_END) + 1)
+                        cur += buf[:keep]; buf = buf[keep:]; break
+                    cur += buf[:i]; buf = buf[i + len(PASTE_END):]
+                    pastes.append(cur); cur = None; got = True
+                elif buf.startswith(PASTE_START):
+                    cur = b""; buf = buf[len(PASTE_START):]
+                elif PASTE_START.startswith(buf):
+                    break  # partial start marker; wait for the rest
+                elif buf in (b"\r", b"\n"):
+                    buf = b""; done = True
+                elif buf[:1] == b"\x15":
+                    buf = buf[1:]
+                    if pastes:
+                        pastes = []; print("\r\033[K", end=""); say("dim", "  (paste cleared)")
+                        say("yl", prompt, end="")
+                elif len(buf) > 1 and buf[:1] != b"\x1b":
+                    pastes.append(buf); buf = b""; got = True  # terminal without bracketed paste
+                else:
+                    buf = buf[1:]  # stray keystroke: ignore
+            if got:
+                print("\r\033[K", end="")
+                show_paste(_paste_text(pastes[-1]))
+                say("yl", prompt, end="")
+    finally:
+        sys.stdout.write("\x1b[?2004l"); sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        p.send_signal(signal.SIGINT); p.wait(timeout=5)
     print(f"  ({time.time() - t0:.1f}s)")
-    return wav
+    return wav, "\n\n".join(_paste_text(x) for x in pastes)
 
 def transcribe(stt, wav):
     segs, _ = stt.transcribe(wav, beam_size=5, vad_filter=True, language="en")
@@ -330,6 +388,15 @@ class Claude:
             say("yl", "[claude failed] " + p.stderr.read()[-800:])
 
 # ---------- main loop ----------
+def read_input():
+    """One line, plus any lines already waiting: a multi-line paste becomes one message."""
+    lines = [sys.stdin.readline().rstrip("\n")]
+    while stdin_ready(0.05):
+        line = sys.stdin.readline()
+        if not line: break
+        lines.append(line.rstrip("\n"))
+    return "\n".join(lines).strip()
+
 def stdin_ready(timeout):
     r, _, _ = select.select([sys.stdin], [], [], timeout); return bool(r)
 
@@ -371,7 +438,7 @@ def main():
             say("dim", "(speaking — p+Enter to pause, Enter to interrupt)", end="\r")
             while spk.speaking():
                 if stdin_ready(0.1):
-                    cmd = sys.stdin.readline().strip()
+                    cmd = read_input()
                     if cmd.lower() == "p": spk.toggle_pause(); continue
                     spk.stop(); time.sleep(0.15)
                     print(" " * 60, end="\r")
@@ -379,9 +446,9 @@ def main():
             else:
                 cmd = None
             if cmd is None:
-                print(" " * 40, end="\r"); say("b", "▶ Enter to talk: ", end=""); cmd = sys.stdin.readline().strip()
+                print(" " * 40, end="\r"); say("b", "▶ Enter to talk: ", end=""); cmd = read_input()
         else:
-            say("b", "▶ Enter to talk: ", end=""); cmd = sys.stdin.readline().strip()
+            say("b", "▶ Enter to talk: ", end=""); cmd = read_input()
 
         if cmd.lower() in ("q", "quit", "exit"): break
         if cmd.lower() == "r": spk.put(last); continue
@@ -391,11 +458,15 @@ def main():
             continue
         if re.fullmatch(r"[cC]\d*", cmd): copy_block(int(cmd[1:]) if cmd[1:] else len(BLOCKS)); continue
         if cmd.lower() == "t":
-            say("b", "You (type): ", end=""); text = sys.stdin.readline().strip()
+            say("b", "You (type): ", end=""); text = read_input()
         elif cmd:
             text = cmd  # typed straight at the prompt
         else:
-            text = transcribe(stt, record_until_enter())
+            wav, paste = record_until_enter()
+            text = transcribe(stt, wav)
+            if paste:
+                say("gr", f"You: {text or '(no speech)'}"); show_paste(paste)
+                last = llm.ask(f"{text}\n\n{paste}" if text else paste, spk); continue
         if not text: say("yl", "(heard nothing — try again)"); continue
         say("gr", f"You: {text}")
         last = llm.ask(text, spk)
