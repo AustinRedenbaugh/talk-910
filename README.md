@@ -1,4 +1,4 @@
-# talk-hype
+# talk-hyp
 
 Talk out loud with a Claude Code agent about HyperShell. You speak, Whisper turns it into
 text, `claude -p` answers with full Claude Code abilities, and Piper reads the answer back.
@@ -45,8 +45,8 @@ repeats back any request that might have been mis-transcribed.
 ## Install
 
 ```bash
-git clone https://github.com/aredenba-rh/talk-hype.git
-cd talk-hype && ./install.sh
+git clone https://github.com/aredenba-rh/talk-hyp.git
+cd talk-hyp && ./install.sh
 ```
 
 The installer creates a venv in `~/.local/share/dictate/.venv`, downloads the
