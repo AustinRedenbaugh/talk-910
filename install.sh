@@ -20,4 +20,6 @@ fi
 [[ -f "$DATA/system-prompt.md" ]] || cp "$REPO/system-prompt.example.md" "$DATA/system-prompt.md"
 
 for b in talk-claude talk-hyp talk-pause; do ln -sf "$REPO/bin/$b" "$HOME/.local/bin/$b"; done
-echo "Installed. Run: talk-hyp   (edit $DATA/system-prompt.md to add your cluster inventory)"
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "warning: add ~/.local/bin to your PATH" >&2;; esac
+echo "Installed. In any project, run: talk-claude   (HyperShell users: talk-hyp)"
+echo "Standing context the agent always sees: $DATA/system-prompt.md"

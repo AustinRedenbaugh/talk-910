@@ -1,79 +1,154 @@
 # talk-hyp
 
-Talk out loud with a Claude Code agent about HyperShell. You speak, Whisper turns it into
-text, `claude -p` answers with full Claude Code abilities, and Piper reads the answer back.
-It is built for the HyperShell setup: it starts in `hypershell-gitops` with the `hypershell`
-source repo next to it, and it knows how to say fleet names out loud (`hyp0` is read as
-"hype zero", `hypc-ibm-107` as "H Y P C I B M 1 0 7", `PR #1492` as "PR 14 92").
+Talk out loud with [Claude Code](https://docs.claude.com/en/docs/claude-code). You speak,
+Whisper turns it into text on your machine, Claude Code answers, and Piper reads the answer
+back, also on your machine. It is meant for learning and working hands-free: ask questions
+about a codebase, have it explain things one idea at a time, or let it do the work while
+you talk it through.
 
 ```
-speak -> faster-whisper (local) -> claude -p (stream-json) -> Piper (local) -> speakers
+mic -> faster-whisper (local) -> claude -p (streamed) -> Piper (local) -> speakers
 ```
 
-## Commands
+Speech starts as soon as the first sentence of the answer arrives, and the full text is
+also shown on screen. Commands, paths and links go in numbered on-screen blocks that are
+never read aloud; type `c1` to copy block 1.
 
-| Command | What it does |
+There are two ways to run it:
+
+- **`talk-claude`** works in any project. It starts in the current directory and is
+  read-only unless you pass `--full-access`.
+- **`talk-hyp`** is the flavor I use at work for the HyperShell fleet. It starts in the
+  `hypershell-gitops` repo, knows how to say fleet names ("hyp0" is read as "hype zero"),
+  and has full access. If you don't work on HyperShell, use `talk-claude`.
+
+## Quick start
+
+1. Install the system packages (Linux with PipeWire; Wayland for the clipboard):
+
+   ```bash
+   # Fedora
+   sudo dnf install pipewire-utils wl-clipboard python3
+   # Ubuntu / Debian
+   sudo apt install pipewire-bin wl-clipboard python3-venv
+   ```
+
+2. Install Claude Code and log in once, so that `claude -p "hello"` answers in a terminal.
+   Any backend Claude Code supports works (Claude subscription, Anthropic API key,
+   Vertex AI or Bedrock).
+
+3. Install talk-hyp:
+
+   ```bash
+   git clone https://github.com/aredenba-rh/talk-hyp.git
+   cd talk-hyp && ./install.sh
+   ```
+
+   The installer creates a Python venv in `~/.local/share/dictate`, downloads the Piper
+   voice (about 60 MB) and links the commands into `~/.local/bin`. Make sure
+   `~/.local/bin` is on your `PATH`.
+
+4. Run it in a project:
+
+   ```bash
+   cd ~/some/project
+   talk-claude
+   ```
+
+   The first run downloads the Whisper `small.en` model (about 500 MB), so give it a
+   minute. Then press **Enter**, talk, and press **Enter** again.
+
+## Controls
+
+| Key (in the talk terminal) | What it does |
 |---|---|
-| `talk-hyp` | HyperShell voice agent with full access, started in `hypershell-gitops` |
-| `talk-hyp --resume-last` | Pick up the previous voice conversation |
-| `talk-claude` | Generic voice chat in the current directory (read-only unless `--full-access`) |
-| `talk-pause` | Pause or resume speech from any window (bind it to a desktop hotkey) |
+| **Enter** | Start recording; **Enter** again sends |
+| **Enter** while it speaks | Stop speaking and start recording |
+| **Ctrl+\\** or `p` + Enter | Pause or resume speech mid-sentence |
+| **Ctrl+C** | Cancel the current turn (does not quit) |
+| `c3` + Enter | Copy on-screen block 3 to the clipboard (`c` alone copies the latest) |
+| `t` + Enter | Type a message instead of speaking |
+| `r` + Enter | Repeat the last answer |
+| `q` + Enter | Quit; prints a `claude --resume <id>` command to continue in text |
 
-## Controls (in the talk terminal)
+`talk-claude --resume-last` picks up the previous voice conversation.
 
-- **Enter** starts recording. Press **Enter** again to send.
-- **Enter** while Claude is speaking interrupts it so you can talk.
-- **Ctrl+\\** or **p** + Enter pauses or resumes speech. **Ctrl+C** cancels the current turn.
-- **cN** copies code block N to the clipboard. Commands and paths go in numbered on-screen blocks and are never read aloud.
-- **t** lets you type a message. **r** repeats the last answer. **q** quits.
+### A pause hotkey that works from any window
 
-## Safety in full-access mode
-
-`talk-hyp` runs `claude` with `--dangerously-skip-permissions`, because headless mode has no
-one to click on permission prompts. The voice system prompt tells the agent to say out loud
-what it is about to do and wait for your "yes" before anything irreversible or shared:
-`git push`, opening or merging PRs, `terraform apply/destroy`, `bin/tf-apply`,
-`bin/teardown-cluster`, `oc`/`kubectl` changes to live clusters, and deletions. It also
-repeats back any request that might have been mis-transcribed.
-
-## Requirements
-
-- Linux with PipeWire (`pw-record`, `pw-play`) and Wayland (`wl-copy`)
-- [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude`) on PATH and logged in
-- Python 3.10+
-
-## Install
+`talk-pause` pauses or resumes the voice of the running session. Bind it to a key. On GNOME:
 
 ```bash
-git clone https://github.com/aredenba-rh/talk-hyp.git
-cd talk-hyp && ./install.sh
+P=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/talk-pause/
+gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "['$P']"
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$P name 'Pause Claude voice'
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$P command "$HOME/.local/bin/talk-pause"
+gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:$P binding 'Pause'
 ```
 
-The installer creates a venv in `~/.local/share/dictate/.venv`, downloads the
-`en_US-lessac-medium` Piper voice, copies `system-prompt.example.md` to
-`~/.local/share/dictate/system-prompt.md`, and links the commands into `~/.local/bin`.
+The first command replaces your list of custom shortcuts; if you already have some, add
+`$P` to the existing list instead (`gsettings get ... custom-keybindings` shows it).
+Or use Settings > Keyboard > Custom Shortcuts.
+
+## Read-only and full access
+
+By default `talk-claude` lets Claude read files and nothing else.
+
+With `--full-access` (and always with `talk-hyp`), Claude can edit files, run commands,
+push and open pull requests, like a normal Claude Code session started with
+`--dangerously-skip-permissions`. Headless mode has no one to click permission prompts,
+so this is the only way to let it act. The voice prompt tells it to repeat back anything
+that might have been misheard, and to say out loud what it is about to do and wait for
+your "yes" before anything irreversible or shared (pushes, PRs, deletions, changes to
+live systems). These are instructions it follows, not hard blocks, so use full access in
+projects where that is acceptable.
+
+## Privacy
+
+Your audio never leaves the machine: recording, transcription and speech all run
+locally. The transcribed text goes to Claude through Claude Code, the same as typing it.
 
 ## Standing context
 
-`~/.local/share/dictate/system-prompt.md` is added to the system prompt and re-read on
-every turn, so edits take effect from the next question. Put your cluster inventory there
-(which hubs and spokes are real, and which one is production). The agent is also told
-it may update this file itself when you correct a fact. This file stays on your machine
-and is never committed.
+`~/.local/share/dictate/system-prompt.md` is added to every turn and re-read each time,
+so edits take effect from the next question. Put things there that the agent should
+always know: your project's vocabulary, how you like answers, facts it keeps getting
+wrong. The agent may update it itself when you correct it. The installer starts it from
+`system-prompt.example.md` (the HyperShell version); replace it with your own.
 
 ## Configuration
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `HYPERSHELL_GITOPS` | `~/Documents/GitHub/hypershell-gitops` | Where `talk-hyp` starts |
-| `TALK_HYP_SESSION` | unset | Fork an existing Claude Code session so the voice agent inherits its context |
-| `TALK_VERTEX_PROJECT` | unset | Pin a Vertex AI project for every call (overrides settings.json) |
+| `TALK_RATE` | `0.9` | Speech speed (1.0 = normal). Writing a number to `~/.local/share/dictate/rate` changes it live |
+| `DICTATE_MODEL` | `small.en` | Whisper model (`base.en` is faster, `medium.en` more accurate) |
+| `TALK_VOICE` | `en_US-lessac-medium` | Piper voice ([list](https://rhasspy.github.io/piper-samples/)); run `install.sh` again after changing it |
+| `TALK_VERTEX_PROJECT` | unset | Pin a Vertex AI project for every call, overriding `~/.claude/settings.json` |
 | `TALK_VERTEX_REGION` | `global` | Vertex region, used with `TALK_VERTEX_PROJECT` |
-| `TALK_GCP_CREDENTIALS` | unset | Path to a service-account JSON for Vertex |
-| `DICTATE_MODEL` | `small.en` | Whisper model (`base.en` is faster, `medium.en` is more accurate) |
-| `TALK_RATE` | `0.9` | Speech speed. Writing a number to `~/.local/share/dictate/rate` changes it live |
-| `TALK_VOICE` | `en_US-lessac-medium` | Piper voice name |
-| `TALK_DATA_DIR` | `~/.local/share/dictate` | venv, voices, standing context, and last session |
+| `TALK_GCP_CREDENTIALS` | unset | Service-account JSON for Vertex |
+| `TALK_DATA_DIR` | `~/.local/share/dictate` | venv, voices, standing context, last session |
+| `HYPERSHELL_GITOPS` | `~/Documents/GitHub/hypershell-gitops` | Where `talk-hyp` starts |
+| `TALK_HYP_SESSION` | unset | Session for `talk-hyp` to fork, so it inherits that conversation's context |
 
-When you quit, it prints the `claude --resume <id>` command so you can carry on the same
-conversation in text.
+Command-line options: `talk-claude --help`.
+
+## Troubleshooting
+
+- **"heard nothing"**: check the input device in your sound settings, and that
+  `pw-record /tmp/t.wav` (Ctrl+C after a few seconds) followed by `pw-play /tmp/t.wav`
+  plays your voice back.
+- **An API error on the first answer** (for example "model not available" or a 403):
+  `claude -p "hello"` fails the same way, so fix the Claude Code login or model access
+  first. On Vertex, a project in `~/.claude/settings.json` that lacks the model is the
+  usual cause; `TALK_VERTEX_PROJECT` overrides it.
+- **`c1` does not copy**: copying uses `wl-copy`, which needs a Wayland session.
+- **It talks too fast**: `echo 0.8 > ~/.local/share/dictate/rate` takes effect from the
+  next sentence.
+
+## Uninstall
+
+```bash
+rm ~/.local/bin/talk-claude ~/.local/bin/talk-hyp ~/.local/bin/talk-pause
+rm -rf ~/.local/share/dictate   # venv, voice, standing context
+```
+
+The Whisper model is cached under `~/.cache/huggingface`.
