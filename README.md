@@ -65,13 +65,30 @@ There are two ways to run it:
 | **Enter** | Start recording; **Enter** again sends |
 | **Enter** while it speaks | Stop speaking and start recording |
 | **Ctrl+\\** or `p` + Enter | Pause or resume speech mid-sentence |
-| **Ctrl+C** | Cancel the current turn (does not quit) |
+| **Ctrl+C** | Cancel the current turn (does not quit; background tasks keep running) |
 | `c3` + Enter | Copy on-screen block 3 to the clipboard (`c` alone copies the latest) |
 | `t` + Enter | Type a message instead of speaking |
 | `r` + Enter | Repeat the last answer |
+| `a` + Enter | Show background tasks and their sub-agents' latest tool calls |
 | `q` + Enter | Quit; prints a `claude --resume <id>` command to continue in text |
 
 `talk-claude --resume-last` picks up the previous voice conversation.
+
+### Background sub-agents
+
+One `claude` process serves the whole conversation (stream-json input), so you can ask
+Claude to send a sub-agent off on a long investigation and keep talking. While it works,
+the prompt shows `(1 background task running · a = activity)`; its own commands stay off
+the main screen. Follow them live from another terminal:
+
+```bash
+tail -f ~/.local/share/dictate/subagents.log
+```
+
+When a task finishes, the terminal rings, prints `🔔 Background task completed`, and
+Claude reports the result out loud by itself. If you are recording at that moment, the
+report waits until you send. Quitting while a task runs asks you to press `q` twice,
+because quitting stops it.
 
 ### A pause hotkey that works from any window
 

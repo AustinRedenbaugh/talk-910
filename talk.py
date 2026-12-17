@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Voice conversation with Claude Code: speak -> Whisper -> claude -p -> Piper -> speakers.
+"""Voice conversation with Claude Code: speak -> Whisper -> claude -> Piper -> speakers.
+
+One claude process serves the whole conversation, so background sub-agents keep working
+while you talk; when one finishes, Claude tells you by itself.
 
 Controls (in this terminal):
   Enter        start talking; Enter again to send
   Ctrl+Shift+V while listening: attach a paste (sent two lines below your words; Ctrl+U drops it)
   Enter        while Claude is speaking: stop it and talk
   c3 + Enter   copy block 3 to the clipboard (c alone = latest block)
+  a + Enter    show background tasks and what their sub-agents are doing
   t + Enter    type a message instead
   r + Enter    repeat the last answer
   q + Enter    quit
 """
 import warnings; warnings.filterwarnings("ignore", category=DeprecationWarning)
-import argparse, json, os, queue, re, select, signal, subprocess, sys, tempfile, threading, time, wave
+import argparse, atexit, json, os, queue, re, select, signal, subprocess, sys, tempfile, threading, time, wave
 
 HOME = os.path.expanduser("~")
 DIR = os.environ.get("TALK_DATA_DIR", os.path.join(HOME, ".local/share/dictate"))
@@ -60,7 +64,10 @@ a PR, terraform apply or destroy, bin/tf-apply, bin/teardown-cluster, oc or kube
 live cluster, deleting files or branches, sending messages), say in one sentence exactly what you \
 will do and wait for the user to say yes. Local edits, reads, tests and commits on a branch need no confirmation. \
 (3) Before a task that will take a while, say in one sentence what you are about to do; \
-afterwards, give a short spoken summary and offer to read details from the screen."""
+afterwards, give a short spoken summary and offer to read details from the screen. \
+(4) For a long investigation, run a background sub-agent (Agent tool, run_in_background) so \
+the conversation can go on meanwhile; the voice app shows it as running. When it finishes \
+you are told and get a turn: say briefly what it found and offer details."""
 
 
 C = {"dim": "\033[2m", "b": "\033[1m", "cy": "\033[36m", "gr": "\033[32m", "yl": "\033[33m", "r": "\033[0m"}
@@ -309,83 +316,258 @@ def extra_context():
 LAST_SESSION = os.path.join(DIR, "last-session")
 RATE_FILE = os.path.join(DIR, "rate")
 PID_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "talk-claude.pid")
+SUBAGENT_LOG = os.path.join(DIR, "subagents.log")  # background sub-agents' tool calls
 
 def tool_label(b):
     n, i = b.get("name"), b.get("input", {}) or {}
     detail = i.get("command") or i.get("file_path") or i.get("pattern") or i.get("description") or ""
     return f"{n}: {str(detail).splitlines()[0][:110] if detail else ''}"
-class Claude:
-    def __init__(self, a):
-        self.a = a; self.sid = a.session; self.forked = not a.fork
 
-    def ask(self, text, speaker):
-        cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+class Muted:
+    """Stands in for the Speaker when a turn should be printed but not spoken."""
+    def put(self, text): pass
+
+class Claude:
+    """One `claude -p` process in stream-json mode for the whole conversation.
+
+    Each message is written to its stdin, so a background sub-agent keeps running
+    between turns, and when it finishes Claude starts a turn by itself to report.
+    A reader thread queues the events; the main thread renders them in pump(), so
+    nothing is printed or spoken while the user is recording. Sub-agent events are
+    kept off the screen: they go to the activity list (`a`) and SUBAGENT_LOG."""
+
+    def __init__(self, a):
+        self.a = a; self.sid = a.session; self.fork = a.fork
+        self.p = None; self.prompt = None; self.events = queue.Queue()
+        self.sent = self.answered = 0      # our messages, and results that answered them
+        self.tasks = {}                    # running background task_id -> description
+        self.activity = []                 # recent sub-agent tool calls, for `a`
+        self.turn = None                   # rendering state of the turn on screen
+        self.interrupted = False; self.last = ""
+
+    # ----- process -----
+    def _system_prompt(self):
+        rules = FULL_ACCESS_RULES if self.a.full_access else READ_ONLY_RULES
+        return VOICE_BASE + rules + extra_context()
+
+    def _start(self):
+        cmd = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+               "--verbose", "--include-partial-messages", "--replay-user-messages",
+               "--append-system-prompt", self.prompt]
         if self.a.full_access:
             # Same posture as an interactive session started with --dangerously-skip-permissions:
             # headless mode has no one to answer permission prompts.
-            cmd += ["--append-system-prompt", VOICE_BASE + FULL_ACCESS_RULES + extra_context(),
-                    "--dangerously-skip-permissions"]
+            cmd += ["--dangerously-skip-permissions"]
         else:
-            cmd += ["--append-system-prompt", VOICE_BASE + READ_ONLY_RULES + extra_context(),
-                    "--allowedTools", "Read", "Grep", "Glob",
+            cmd += ["--allowedTools", "Read", "Grep", "Glob",
                     "--disallowedTools", "Edit", "Write", "NotebookEdit", "Bash"]
         if self.a.model: cmd += ["--model", self.a.model]
         # If TALK_VERTEX_PROJECT is set, pin it so settings.json can't override it.
         if VERTEX_PROJECT: cmd += ["--settings", json.dumps({"env": vertex_env()})]
         if self.sid:
             cmd += ["--resume", self.sid]
-            if not self.forked: cmd += ["--fork-session"]
-        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True, cwd=self.a.cwd, bufsize=1, env=child_env(),
-                             start_new_session=True)  # terminal Ctrl+\ is for pause, not for claude
-        p.stdin.write(text); p.stdin.close()
-        full, buf, got_delta = [], "", False
-        say("cy", "Claude: ", end="")
+            if self.fork: cmd += ["--fork-session"]; self.fork = False
+        self.stderr = open(os.path.join(TMP, "claude-stderr.log"), "w")
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr,
+                                  text=True, cwd=self.a.cwd, bufsize=1, env=child_env(),
+                                  start_new_session=True)  # terminal Ctrl+\ is for pause, not for claude
+        threading.Thread(target=self._read, args=(self.p,), daemon=True).start()
+
+    def _read(self, p):
+        for line in p.stdout:
+            try: self.events.put(json.loads(line))
+            except json.JSONDecodeError: pass
+        self.events.put({"type": "_exit", "proc": p})
+
+    def _write(self, obj):
+        self.p.stdin.write(json.dumps(obj) + "\n"); self.p.stdin.flush()
+
+    def _ensure(self):
+        """Start claude, or restart it to pick up an edited system-prompt.md (never while a
+        background task runs: restarting would kill it)."""
+        prompt = self._system_prompt()
+        if self.p and self.p.poll() is None:
+            if prompt == self.prompt or self.tasks: return
+            say("dim", "  (standing context changed; restarting claude to load it)")
+            self.close()
+        self.prompt = prompt; self._start()
+
+    def close(self, wait=10):
+        """End claude. With stdin closed it waits for background tasks, so on quit
+        (wait=0) it is terminated instead."""
+        if not self.p: return
+        try: self.p.stdin.close()
+        except OSError: pass
+        try: self.p.wait(timeout=wait)
+        except subprocess.TimeoutExpired: self.p.terminate()
+        self.p = None; self.tasks = {}
+
+    # ----- conversation -----
+    def ask(self, text, speaker):
+        """Send a message and render events until Claude has answered it."""
+        self._ensure()
+        try: self._write({"type": "user", "message": {"role": "user", "content": text}})
+        except (BrokenPipeError, OSError):
+            self.p = None; self._ensure()
+            self._write({"type": "user", "message": {"role": "user", "content": text}})
+        self.sent += 1; self.last = ""
         try:
-            self._stream(p, speaker, full)
+            while self.answered < self.sent:
+                self.pump(speaker, timeout=0.1)
         except KeyboardInterrupt:
-            p.terminate(); speaker.stop()
-            try: p.wait(timeout=5)
-            except subprocess.TimeoutExpired: p.kill()
-            say("yl", "\n[turn cancelled with Ctrl+C]")
-        self._save()
-        self.forked = True
-        return "".join(full)
+            speaker.stop(); self.cancel()
+        return self.last
+
+    def cancel(self):
+        """Ctrl+C: stop this turn only. Background sub-agents keep running."""
+        self.interrupted = True
+        try: self._write({"type": "control_request", "request_id": f"int{time.time()}",
+                          "request": {"subtype": "interrupt"}})
+        except OSError: pass
+        deadline = time.time() + 10
+        while self.answered < self.sent and time.time() < deadline:
+            self.pump(Muted(), timeout=0.1)
+        if self.answered < self.sent:  # claude did not stop: end it, resume next time
+            self.p.kill(); self.p = None; self.tasks = {}; self.answered = self.sent
+        say("yl", "\n[turn cancelled with Ctrl+C]")
+
+    def pump(self, speaker, timeout=0.0):
+        """Handle queued events. Returns True if anything was printed."""
+        printed = False
+        try: ev = self.events.get(timeout=timeout) if timeout else self.events.get_nowait()
+        except queue.Empty: return False
+        while True:
+            printed |= self._handle(ev, speaker)
+            try: ev = self.events.get_nowait()
+            except queue.Empty: return printed
+
+    def mute_turn(self):
+        """The user started talking over a sub-agent report: keep printing it, stop speaking it."""
+        if self.turn: self.turn["r"].spk = Muted()
+
+    def _begin_turn(self, speaker, ours):
+        """ours: answers a message we sent (it starts at its echo); otherwise Claude
+        speaks up by itself, after a background task finished."""
+        if ours: say("cy", "Claude: ", end="")
+        else: print("\r\033[K", end=""); say("cy", "Claude (after the background task): ", end="")
+        self.turn = {"ours": ours, "r": Renderer(speaker), "full": [], "delta": False,
+                     "first_block": len(BLOCKS)}
+
+    def _end_turn(self):
+        t, self.turn = self.turn, None
+        if not t: return
+        t["r"].finish(); print()
+        if len(BLOCKS) > t["first_block"]:
+            ns = ", ".join(f"c{i}" for i in range(t["first_block"] + 1, len(BLOCKS) + 1))
+            say("dim", f"(copy a block by typing {ns} at the prompt)")
+        if t["ours"] or t["full"]: self.last = "".join(t["full"])
+
+    def _out(self, speaker):
+        """Render state for main-agent output. Our turns open at their echo, so output
+        with no turn open is Claude reporting by itself."""
+        if self.turn is None: self._begin_turn(speaker, ours=False)
+        return self.turn
+
+    def _handle(self, ev, speaker):
+        t, st = ev.get("type"), ev.get("subtype")
+        if ev.get("session_id"): self.sid = ev["session_id"]
+        if t == "_exit":
+            if ev["proc"] is not self.p: return False
+            self.p = None; self.tasks = {}
+            if self.answered < self.sent:
+                self.answered = self.sent
+                if self.turn: self._end_turn()
+                self.stderr.flush()
+                try: err = open(self.stderr.name).read()[-800:]
+                except OSError: err = ""
+                say("yl", "[claude exited] " + err)
+                speaker.put("Sorry, claude stopped. The error is on screen.")
+            return True
+        if t == "system":
+            return self._system_event(ev, st, speaker)
+        if ev.get("parent_tool_use_id"):  # a sub-agent's own messages: log, do not show
+            self._log_subagent(ev); return False
+        if t == "user":
+            if ev.get("isReplay"):  # claude took our message: its answer follows
+                if self.turn and not self.turn["ours"]: self._end_turn()
+                if not self.turn: self._begin_turn(speaker, ours=True)
+            return False
+        if t == "stream_event":
+            e = ev.get("event", {}); d = e.get("delta", {})
+            if e.get("type") == "message_start" and self.turn: self.turn["delta"] = False
+            if d.get("type") == "text_delta":
+                turn = self._out(speaker); turn["delta"] = True
+                turn["full"].append(d.get("text", "")); turn["r"].feed(d.get("text", ""))
+                return True
+            return False
+        if t == "assistant":
+            printed = False
+            for b in ev.get("message", {}).get("content", []):
+                if b.get("type") == "text" and not (self.turn and self.turn["delta"]):
+                    turn = self._out(speaker); turn["full"].append(b["text"]); turn["r"].feed(b["text"] + "\n")
+                    printed = True
+                elif b.get("type") == "tool_use":
+                    turn = self._out(speaker); turn["r"].finish()
+                    say("dim", f"\n  [{tool_label(b)}]", end=""); printed = True
+            return printed
+        if t == "result":
+            ours = bool(self.turn and self.turn["ours"])
+            if self.turn: self._end_turn()
+            if ours: self.answered = min(self.sent, self.answered + 1)
+            self._save()
+            if ev.get("is_error"):
+                if self.interrupted: self.interrupted = False
+                else:
+                    speaker.stop(); speaker.put("Sorry, the request failed. The error is on screen.")
+                    say("yl", f"[error] {str(ev.get('result') or st)[:600]}")
+            return True
+        return False
+
+    def _system_event(self, ev, st, speaker):
+        if st == "task_started" and ev.get("is_backgrounded") and not ev.get("owned_by_subagent"):
+            self.tasks[ev["task_id"]] = (ev.get("description") or "background task", time.time())
+            if self.turn: self.turn["r"].finish()
+            say("dim", f"\n  ⧗ running in the background: {ev.get('description', '')}  (a + Enter shows its activity)")
+            return True
+        if st == "task_notification" and ev.get("task_id") in self.tasks:
+            desc, t0 = self.tasks.pop(ev["task_id"])
+            status = ev.get("status", "finished")
+            if self.turn: self.turn["r"].finish(); print()
+            else: print("\r\033[K", end="")
+            say("gr", f"\a🔔 Background task {status} after {fmt_secs(time.time() - t0)}: {desc}")
+            return True
+        if st == "background_tasks_changed":  # authoritative list; keeps start times we know
+            live = {x["task_id"]: x.get("description") or "background task" for x in ev.get("tasks", [])}
+            self.tasks = {k: self.tasks.get(k, (v, time.time())) for k, v in live.items()}
+        return False
+
+    def _log_subagent(self, ev):
+        if ev.get("type") != "assistant": return
+        who = ev.get("task_description") or ev.get("subagent_type") or "sub-agent"
+        for b in ev.get("message", {}).get("content", []):
+            if b.get("type") != "tool_use": continue
+            line = f"{time.strftime('%H:%M:%S')} [{who}] {tool_label(b)}"
+            self.activity = (self.activity + [line])[-200:]
+            try:
+                with open(SUBAGENT_LOG, "a") as f: f.write(line + "\n")
+            except OSError: pass
+
+    def show_activity(self):
+        if not self.tasks and not self.activity: say("dim", "(no background tasks this session)"); return
+        for desc, t0 in self.tasks.values(): say("yl", f"  ⧗ running {fmt_secs(time.time() - t0)}: {desc}")
+        for line in self.activity[-15:]: say("dim", "  " + line)
+        say("dim", f"  (follow live in another terminal: tail -f {SUBAGENT_LOG})")
+
+    def status(self):
+        n = len(self.tasks)
+        return f" ({n} background task{'s' if n != 1 else ''} running · a = activity)" if n else ""
 
     def _save(self):
         if self.sid:
             with open(LAST_SESSION, "w") as f: f.write(f"{self.sid}\n{self.a.cwd}\n")
 
-    def _stream(self, p, speaker, full):
-        r, got_delta, first_block = Renderer(speaker), False, len(BLOCKS)
-        for line in p.stdout:
-            try: ev = json.loads(line)
-            except json.JSONDecodeError: continue
-            t = ev.get("type")
-            if ev.get("session_id"): self.sid = ev["session_id"]
-            if t == "stream_event":
-                e = ev.get("event", {})
-                if e.get("type") == "message_start": got_delta = False
-                d = e.get("delta", {})
-                if d.get("type") == "text_delta":
-                    got_delta = True; chunk = d.get("text", "")
-                    full.append(chunk); r.feed(chunk)
-            elif t == "assistant":
-                for b in ev.get("message", {}).get("content", []):
-                    if b.get("type") == "text" and not got_delta:
-                        full.append(b["text"]); r.feed(b["text"] + "\n")
-                    elif b.get("type") == "tool_use":
-                        r.finish(); say("dim", f"\n  [{tool_label(b)}]", end="")
-            elif t == "result" and ev.get("is_error"):
-                speaker.stop(); speaker.put("Sorry, the request failed. The error is on screen.")
-                say("yl", f"\n[error] {str(ev.get('result') or ev.get('subtype'))[:600]}")
-        r.finish()
-        p.wait(); print()
-        if len(BLOCKS) > first_block:
-            ns = ", ".join(f"c{i}" for i in range(first_block + 1, len(BLOCKS) + 1))
-            say("dim", f"(copy a block by typing {ns} at the prompt)")
-        if p.returncode != 0 and not full:
-            say("yl", "[claude failed] " + p.stderr.read()[-800:])
+def fmt_secs(s):
+    s = int(s); return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
 
 # ---------- main loop ----------
 def read_input():
@@ -399,6 +581,25 @@ def read_input():
 
 def stdin_ready(timeout):
     r, _, _ = select.select([sys.stdin], [], [], timeout); return bool(r)
+
+def wait_input(llm, spk):
+    """Wait for a line at the prompt, rendering whatever Claude says meanwhile (it reports
+    by itself when a background task finishes). Enter while it speaks stops the speech."""
+    shown = None
+    while True:
+        want = "speaking" if spk.speaking() else "prompt"
+        if want != shown:
+            print("\r\033[K", end="")
+            if want == "speaking": say("dim", "(speaking — p+Enter to pause, Enter to interrupt)", end="")
+            else: say("b", f"▶ Enter to talk{llm.status()}: ", end="")
+            shown = want
+        if stdin_ready(0.1):
+            cmd = read_input()
+            if cmd.lower() == "p" and spk.speaking(): spk.toggle_pause(); shown = None; continue
+            if spk.speaking():
+                spk.stop(); llm.mute_turn(); time.sleep(0.15)
+            return cmd
+        if llm.pump(spk) and llm.turn is None: shown = None  # output ended: show the prompt again
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -420,6 +621,7 @@ def main():
 
     say("dim", f"Loading Whisper ({a.stt}) and Piper voice…")
     stt = load_stt(a.stt); spk = Speaker(VOICE, a.rate); llm = Claude(a)
+    atexit.register(lambda: llm.p and llm.p.terminate())  # never leave claude behind
     # Ctrl+\ pauses/resumes speech at any moment, even while Claude is still answering.
     signal.signal(signal.SIGQUIT, lambda *_: spk.toggle_pause())
     # SIGUSR1 does the same, so a desktop hotkey (talk-pause) works from any window.
@@ -429,29 +631,20 @@ def main():
     if a.full_access: say("yl", "FULL ACCESS: Claude can edit files, run commands, push and open PRs (it confirms out loud first for irreversible steps). Ctrl+C cancels a turn.")
     else: say("dim", "Read-only mode (add --full-access to allow changes).")
     say("gr", f"Ready. Session: {a.session or 'new'}{' (forked)' if a.fork else ''} · cwd {a.cwd}")
-    say("dim", "Enter = talk · Ctrl+\\ or p = pause/resume speech · Enter while speaking = interrupt · Ctrl+C = cancel a turn · cN = copy block N · t = type · r = repeat · q = quit\n")
-    last = ""
-    if a.greet: last = llm.ask(a.greet, spk)
+    say("dim", "Enter = talk · Ctrl+\\ or p = pause/resume speech · Enter while speaking = interrupt · Ctrl+C = cancel a turn · cN = copy block N · a = background tasks · t = type · r = repeat · q = quit\n")
+    if a.greet: llm.ask(a.greet, spk)
+    quitting = False
 
     while True:
-        if spk.speaking():
-            say("dim", "(speaking — p+Enter to pause, Enter to interrupt)", end="\r")
-            while spk.speaking():
-                if stdin_ready(0.1):
-                    cmd = read_input()
-                    if cmd.lower() == "p": spk.toggle_pause(); continue
-                    spk.stop(); time.sleep(0.15)
-                    print(" " * 60, end="\r")
-                    break
-            else:
-                cmd = None
-            if cmd is None:
-                print(" " * 40, end="\r"); say("b", "▶ Enter to talk: ", end=""); cmd = read_input()
-        else:
-            say("b", "▶ Enter to talk: ", end=""); cmd = read_input()
-
-        if cmd.lower() in ("q", "quit", "exit"): break
-        if cmd.lower() == "r": spk.put(last); continue
+        cmd = wait_input(llm, spk)
+        if cmd.lower() in ("q", "quit", "exit"):
+            if llm.tasks and not quitting:
+                say("yl", f"({len(llm.tasks)} background task(s) still running; quitting stops them. q again to quit.)")
+                quitting = True; continue
+            break
+        quitting = False
+        if cmd.lower() == "r": spk.put(llm.last); continue
+        if cmd.lower() == "a": llm.show_activity(); continue
         if cmd.lower() == "p":
             if spk.paused.is_set(): spk.toggle_pause()
             else: say("dim", "(nothing is playing — p pauses only while Claude is speaking)")
@@ -466,12 +659,12 @@ def main():
             text = transcribe(stt, wav)
             if paste:
                 say("gr", f"You: {text or '(no speech)'}"); show_paste(paste)
-                last = llm.ask(f"{text}\n\n{paste}" if text else paste, spk); continue
+                llm.ask(f"{text}\n\n{paste}" if text else paste, spk); continue
         if not text: say("yl", "(heard nothing — try again)"); continue
         say("gr", f"You: {text}")
-        last = llm.ask(text, spk)
+        llm.ask(text, spk)
 
-    spk.stop(); say("dim", f"Bye. Resume this conversation in text with:  cd {a.cwd} && claude --resume {llm.sid}")
+    spk.stop(); llm.close(wait=0); say("dim", f"Bye. Resume this conversation in text with:  cd {a.cwd} && claude --resume {llm.sid}")
 
 if __name__ == "__main__":
     try: main()
