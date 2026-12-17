@@ -175,7 +175,7 @@ def render(entries, sel, archived, note="", top=0, size=None):
     out = [f"{C['b']}Voice conversations{C['r']}" + (f"{C['yl']}  · archived{C['r']}" if archived else ""), ""]
     rows = [None] + entries
     room = max(3, lines - 6)
-    tw = max(16, cols - 36)
+    tw = max(16, min(60, cols - 42))
     for i in range(top, min(len(rows), top + room)):
         e = rows[i]
         if e is None:
