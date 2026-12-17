@@ -4,6 +4,11 @@
 One claude process serves the whole conversation, so background sub-agents keep working
 while you talk; when one finishes, Claude tells you by itself.
 
+With no session option it opens a menu of your voice conversations (pinned first, then
+newest): arrows or a number + Enter continue one, n starts a new one, p pins, a archives,
+v shows archived, r renames, d deletes (with its transcript), q quits. --new, --session and
+--resume-last skip the menu.
+
 Controls (in this terminal):
   Enter        start talking; Enter again to send
   Ctrl+Shift+V while listening: attach a paste (sent two lines below your words; Ctrl+U drops it)
@@ -15,6 +20,7 @@ Controls (in this terminal):
   q + Enter    quit
 """
 import warnings; warnings.filterwarnings("ignore", category=DeprecationWarning)
+import conversations
 import argparse, atexit, json, os, queue, re, select, signal, subprocess, sys, tempfile, threading, time, wave
 
 HOME = os.path.expanduser("~")
@@ -344,6 +350,8 @@ class Claude:
         self.activity = []                 # recent sub-agent tool calls, for `a`
         self.turn = None                   # rendering state of the turn on screen
         self.interrupted = False; self.last = ""
+        self.isid = None if a.fork else a.session  # this conversation's id in the index
+        self.first = ""                    # first real message sent: the title comes from it
 
     # ----- process -----
     def _system_prompt(self):
@@ -406,6 +414,7 @@ class Claude:
     def ask(self, text, speaker):
         """Send a message and render events until Claude has answered it."""
         self._ensure()
+        if not self.first and text != self.a.greet: self.first = conversations.real_text(text)
         try: self._write({"type": "user", "message": {"role": "user", "content": text}})
         except (BrokenPipeError, OSError):
             self.p = None; self._ensure()
@@ -563,8 +572,17 @@ class Claude:
         return f" ({n} background task{'s' if n != 1 else ''} running · a = activity)" if n else ""
 
     def _save(self):
-        if self.sid:
-            with open(LAST_SESSION, "w") as f: f.write(f"{self.sid}\n{self.a.cwd}\n")
+        if not self.sid: return
+        with open(LAST_SESSION, "w") as f: f.write(f"{self.sid}\n{self.a.cwd}\n")
+        # A new conversation enters the list once the user has said something real.
+        if not (self.isid or self.first): return
+        try:
+            e = conversations.touch(self.sid, self.a.cwd, old=self.isid); self.isid = self.sid
+            if not e["title"] and self.first: conversations.title_async(self.sid, self.first, child_env(), title_args())
+        except OSError as err: say("dim", f"  (could not update the conversation list: {err})")
+
+def title_args():
+    return ["--settings", json.dumps({"env": vertex_env()})] if VERTEX_PROJECT else []
 
 def fmt_secs(s):
     s = int(s); return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
@@ -601,6 +619,8 @@ def wait_input(llm, spk):
             return cmd
         if llm.pump(spk) and llm.turn is None: shown = None  # output ended: show the prompt again
 
+RESUME_GREET = "I'm back on voice. In one sentence, remind me where we left off."
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--session", help="Claude Code session ID to resume (default: start fresh)")
@@ -613,11 +633,23 @@ def main():
     ap.add_argument("--full-access", action="store_true",
                     help="let Claude edit files, run commands and open PRs without prompts")
     ap.add_argument("--resume-last", action="store_true", help="continue the previous voice session")
+    ap.add_argument("--new", action="store_true", help="start a new conversation without showing the menu")
     a = ap.parse_args()
+    title = ""
     if a.resume_last:
         if not os.path.exists(LAST_SESSION): sys.exit("no previous voice session saved")
         sid, cwd = open(LAST_SESSION).read().split("\n")[:2]
-        a.session, a.cwd, a.fork, a.greet = sid, cwd, False, a.greet and "I'm back on voice. In one sentence, remind me where we left off."
+        a.session, a.cwd, a.fork, a.greet = sid, cwd, False, a.greet and RESUME_GREET
+    elif not (a.session or a.new) and sys.stdin.isatty():
+        # No session asked for: pick one from the menu, before the slow model loading.
+        try: conversations.seed(LAST_SESSION)
+        except OSError: pass
+        choice = conversations.menu()
+        if not choice: return
+        if choice[0] == "open":
+            e = choice[1]; title = e.get("title", "")
+            if not os.path.isdir(e["cwd"]): sys.exit(f"the project folder of that conversation is gone: {e['cwd']}")
+            a.session, a.cwd, a.fork, a.greet = e["sid"], e["cwd"], False, RESUME_GREET
 
     say("dim", f"Loading Whisper ({a.stt}) and Piper voice…")
     stt = load_stt(a.stt); spk = Speaker(VOICE, a.rate); llm = Claude(a)
@@ -630,6 +662,7 @@ def main():
     say("dim", f"Vertex: {VERTEX_PROJECT} · {VERTEX_REGION}" if VERTEX_PROJECT else "Model backend: claude's own config")
     if a.full_access: say("yl", "FULL ACCESS: Claude can edit files, run commands, push and open PRs (it confirms out loud first for irreversible steps). Ctrl+C cancels a turn.")
     else: say("dim", "Read-only mode (add --full-access to allow changes).")
+    if title: say("b", f"Continuing: {title}")
     say("gr", f"Ready. Session: {a.session or 'new'}{' (forked)' if a.fork else ''} · cwd {a.cwd}")
     say("dim", "Enter = talk · Ctrl+\\ or p = pause/resume speech · Enter while speaking = interrupt · Ctrl+C = cancel a turn · cN = copy block N · a = background tasks · t = type · r = repeat · q = quit\n")
     if a.greet: llm.ask(a.greet, spk)
