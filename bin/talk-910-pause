@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+PID_FILE="${TALK_910_DATA_DIR:-$HOME/.local/share/talk-910}/talk-910.pid"
+if [[ -r "$PID_FILE" ]]; then
+  read -r PID < "$PID_FILE" || [[ -n "$PID" ]]
+  if [[ "$PID" =~ ^[0-9]+$ && $(ps -p "$PID" -o command=) == *talk.py* ]]; then
+    kill -USR1 "$PID" 2>/dev/null
+  fi
+fi

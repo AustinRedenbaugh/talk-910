@@ -1,4 +1,48 @@
-# talk-hyp
+# talk-910
+
+Talk with Codex from a terminal. Whisper transcribes locally, Codex streams its
+answer using your ChatGPT login, and Piper reads it back locally. Commands and
+links can stay on screen in numbered blocks. Use `c1` to copy block 1.
+
+## Run with Codex
+
+Install Python 3 and [Codex CLI](https://developers.openai.com/codex/cli/).
+On macOS, install FFmpeg with `brew install ffmpeg`. On Linux, install PipeWire
+and `wl-clipboard` as below. Sign in to Codex with ChatGPT before installing.
+
+```sh
+git clone https://github.com/AustinRedenbaugh/talk-910.git
+cd talk-910
+./install.sh --codex /path/to/your/workspace
+talk-910
+```
+
+The defaults are `gpt-6.2-sol` and high reasoning effort. Set `--model` or
+`--effort` on `talk-910` for a particular session. The app uses Codex's workspace
+sandbox and shows its approval prompts in the terminal. It inherits the MCP
+servers configured in your Codex installation. [Codex App Server](https://developers.openai.com/codex/app-server/)
+
+Press Enter to start recording and again to send. The menu can resume, pin,
+rename or archive conversations. `talk-910 --resume-last` bypasses the menu,
+`talk-910 --text` skips audio, and `talk-910-pause` toggles speech from another
+terminal or a hotkey. `a` shows recent tool activity. The Codex integration
+streams an active turn and keeps its thread. Claude's asynchronous background-task
+announcements apply to the original Claude launchers below.
+
+Piper is downloaded at install. Whisper downloads its model on first use. On
+macOS, the terminal that launches the app needs Microphone access in System
+Settings. To select a different input, list devices with
+`ffmpeg -f avfoundation -list_devices true -i ''`, then set `TALK_AUDIO_DEVICE`
+to the audio index. [FFmpeg AVFoundation docs](https://ffmpeg.org/ffmpeg-devices.html#avfoundation)
+
+The app stores its workspace path, voice index, and standing context in
+`~/.local/share/talk-910/`. Edit `system-prompt.md` there to change standing
+context. Put internal links and operating notes in `~/.runbooks/talk-910/` and
+point the prompt to them. Only the generic example belongs in the repo. The
+Codex CLI keeps the transcripts. Removing a conversation from the voice menu
+keeps its Codex thread available for `codex resume`.
+
+## Original Claude Code launchers
 
 Talk out loud with [Claude Code](https://docs.claude.com/en/docs/claude-code). You speak,
 Whisper turns it into text on your machine, Claude Code answers, and Piper reads the answer

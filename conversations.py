@@ -198,7 +198,7 @@ KEYS = {b"\x1b[A": "up", b"\x1bOA": "up", b"k": "up", b"\x1b[B": "down", b"\x1bO
         b"\r": "enter", b"\n": "enter", b"\x1b[H": "home", b"\x1b[F": "end", b"\x1b": "quit", b"q": "quit",
         b"\x1b[5~": "pgup", b"\x1b[6~": "pgdn"}
 
-def menu(fin=None, fout=None):
+def menu(fin=None, fout=None, *, index_only=False):
     """Show the menu until a choice. Returns ("new", None), ("open", entry) or None to quit."""
     import termios, tty
     fin = fin if fin is not None else sys.stdin.fileno()
@@ -260,6 +260,13 @@ def menu(fin=None, fout=None):
             elif cur and k == "r":
                 t = ask_line(f"New title for \"{cur.get('title') or '(untitled)'}\" (empty keeps it): ")
                 if t: set_title(cur["sid"], t[:80]); follow = cur["sid"]
+            elif cur and k == "d" and index_only:
+                out.write(f"\r\n{C['yl']}Remove this conversation from the voice menu? y/N {C['r']}")
+                out.flush()
+                if key() in ("y", "Y"):
+                    with edit() as entries:
+                        entries[:] = [e for e in entries if e["sid"] != cur["sid"]]
+                    note = f"{C['dim']}Removed from voice menu. Its Codex thread is kept.{C['r']}"
             elif cur and k == "d":
                 out.write(f"\r\n{C['yl']}Delete \"{cur.get('title') or '(untitled)'}\" and its Claude transcript? "
                           f"This cannot be undone. y/N {C['r']}"); out.flush()

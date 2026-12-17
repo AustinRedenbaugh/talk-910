@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+SOURCE=${BASH_SOURCE[0]}
+while [[ -L "$SOURCE" ]]; do
+  TARGET=$(readlink "$SOURCE")
+  case "$TARGET" in
+    /*) SOURCE=$TARGET ;;
+    *) SOURCE=$(dirname "$SOURCE")/$TARGET ;;
+  esac
+done
+REPO=$(cd "$(dirname "$SOURCE")/.." && pwd)
+export TALK_BACKEND=codex
+export TALK_DATA_DIR="${TALK_910_DATA_DIR:-$HOME/.local/share/talk-910}"
+WORKSPACE=${TALK_910_CWD:-}
+if [[ -z "$WORKSPACE" && -f "$TALK_DATA_DIR/workspace" ]]; then
+  IFS= read -r WORKSPACE < "$TALK_DATA_DIR/workspace"
+fi
+PYTHON="$TALK_DATA_DIR/.venv/bin/python"
+if [[ ! -x "$PYTHON" ]]; then
+  printf 'Set up talk-910 first with %s/install.sh --codex\n' "$REPO" >&2
+  exit 1
+fi
+exec "$PYTHON" "$REPO/talk.py" --full-access --cwd "${WORKSPACE:-$PWD}" "$@"

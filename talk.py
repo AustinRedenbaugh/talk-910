@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Voice conversation with Claude Code: speak -> Whisper -> claude -> Piper -> speakers.
+"""Voice conversation: speak -> Whisper -> coding agent -> Piper -> speakers.
 
-One claude process serves the whole conversation, so background sub-agents keep working
-while you talk; when one finishes, Claude tells you by itself.
+One agent process serves the conversation, so replies can stream as they are written.
 
 With no session option it opens a menu of your voice conversations (pinned first, then
 newest): arrows or a number + Enter continue one, n starts a new one, p pins, a archives,
@@ -12,21 +11,25 @@ v shows archived, r renames, d deletes (with its transcript), q quits. --new, --
 Controls (in this terminal):
   Enter        start talking; Enter again to send
   Ctrl+Shift+V while listening: attach a paste (sent two lines below your words; Ctrl+U drops it)
-  Enter        while Claude is speaking: stop it and talk
+  Enter        while the agent is speaking: stop it and talk
   c3 + Enter   copy block 3 to the clipboard (c alone = latest block)
-  a + Enter    show background tasks and what their sub-agents are doing
+  a + Enter    show recent tool activity
   t + Enter    type a message instead
   r + Enter    repeat the last answer
   q + Enter    quit
 """
 import warnings; warnings.filterwarnings("ignore", category=DeprecationWarning)
 import conversations
-import argparse, atexit, json, os, queue, re, select, signal, subprocess, sys, tempfile, threading, time, wave
+import argparse, atexit, json, os, queue, re, select, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, wave
+from codex_backend import AppServer, CodexError, DEFAULT_EFFORT, DEFAULT_MODEL
 
 HOME = os.path.expanduser("~")
 DIR = os.environ.get("TALK_DATA_DIR", os.path.join(HOME, ".local/share/dictate"))
 VOICE = os.path.join(DIR, "voices", os.environ.get("TALK_VOICE", "en_US-lessac-medium") + ".onnx")
 TMP = tempfile.mkdtemp(prefix="talk-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)
+CODEX = os.environ.get("TALK_BACKEND") == "codex"
+MAC = sys.platform == "darwin"
 # Optional: pin the Vertex project/region/credentials used for every claude call, so a
 # different project in ~/.bashrc or ~/.claude/settings.json is never inherited.
 # Unset TALK_VERTEX_PROJECT = use whatever `claude` is already configured with.
@@ -48,11 +51,11 @@ def child_env():
 
 VOICE_BASE = """You are in a spoken voice conversation. The user hears your replies through \
 text-to-speech and speaks to you; their words reach you through speech recognition, so expect \
-small transcription errors and infer the intended words (for example "hype zero" means hyp0, \
-"one oh seven" means hypc-ibm-107). The user is learning, so teach: explain plainly, one idea \
+small transcription errors and use the standing context to infer intended product names and identifiers. \
+Explain plainly, one idea \
 at a time, and check understanding now and then. Keep each spoken reply short, about two to five \
 sentences, unless asked for more. Write for the ear: no markdown headings, tables or bullet lists, \
-and no URLs in speech. Write numbers and identifiers in normal written form (107, hyp0, PR #1492); the speech layer converts them for the ear. Spell out long IDs only if asked. \
+and no URLs in speech. Write numbers and identifiers in normal written form (107, PR #1492); the speech layer converts them for the ear. Spell out long IDs only if asked. \
 When the user needs exact text to copy (a command, a path, a URL, a config snippet, a long ID), \
 put it in a fenced code block. Fenced blocks are shown on screen, numbered, and never spoken; the \
 user copies block N by typing cN. In speech, refer to it briefly, for example "the command is on \
@@ -96,6 +99,13 @@ def show_paste(paste):
 
 def _paste_text(b): return b.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
 
+def record_command(wav):
+    if MAC:
+        device = os.environ.get("TALK_AUDIO_DEVICE", "default")
+        return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "avfoundation",
+                "-i", f":{device}", "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "-y", wav]
+    return ["pw-record", "--rate", "16000", "--channels", "1", wav]
+
 def record_until_enter():
     """Record until Enter. Anything pasted meanwhile (Ctrl+Shift+V) is collected, not sent:
     bracketed paste keeps its newlines from counting as Enter. Ctrl+U drops the paste.
@@ -103,8 +113,7 @@ def record_until_enter():
     import termios, tty
     wav = os.path.join(TMP, "in.wav")
     if os.path.exists(wav): os.remove(wav)
-    p = subprocess.Popen(["pw-record", "--rate", "16000", "--channels", "1", wav], start_new_session=True,
-                         stderr=subprocess.DEVNULL)
+    p = subprocess.Popen(record_command(wav), start_new_session=True)
     prompt = "● Listening… paste any time · Enter to send"
     say("yl", prompt, end="")
     t0 = time.time()
@@ -149,11 +158,17 @@ def record_until_enter():
     finally:
         sys.stdout.write("\x1b[?2004l"); sys.stdout.flush()
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
-        p.send_signal(signal.SIGINT); p.wait(timeout=5)
+        if p.poll() is None: p.send_signal(signal.SIGINT)
+        try: p.wait(timeout=5)
+        except subprocess.TimeoutExpired: p.kill(); p.wait()
     print(f"  ({time.time() - t0:.1f}s)")
     return wav, "\n\n".join(_paste_text(x) for x in pastes)
 
 def transcribe(stt, wav):
+    if not os.path.isfile(wav) or os.path.getsize(wav) <= 80:
+        if MAC:
+            say("yl", "No microphone audio. Check your input device and allow microphone access for your terminal in System Settings.")
+        return ""
     segs, _ = stt.transcribe(wav, beam_size=5, vad_filter=True, language="en")
     return " ".join(s.text.strip() for s in segs).strip()
 
@@ -219,7 +234,7 @@ class Speaker:
                 else: self.voice.synthesize_wav(text, w)
             while self.paused.is_set() and gen == self.gen: time.sleep(0.05)
             if gen != self.gen: continue
-            self.proc = subprocess.Popen(["pw-play", path], stderr=subprocess.DEVNULL,
+            self.proc = subprocess.Popen(["afplay" if MAC else "pw-play", path], stderr=subprocess.DEVNULL,
                                          start_new_session=True); self.proc.wait()
             if self.q.empty(): self.busy.clear()
 
@@ -231,6 +246,8 @@ def speakable(t):
     t = re.sub(r"^\s*[#>|*-]+\s*", "", t, flags=re.M)
     t = re.sub(r"[*#|]", "", t)
     t = re.sub(r"(?<=\w)_(?=\w)", " ", t)
+    if CODEX:
+        t = re.sub(r"\b(CCS|ERP|MCP|SDLC|API|UI)\b", lambda m: " ".join(m.group(1)), t)
     t = t.replace("hyp0", "hype zero").replace("->", " to ").replace("→", " to ")
     t = re.sub(r"\bhypc-ibm-(\d+)", lambda m: "H Y P C I B M " + " ".join(m.group(1)), t)
     t = re.sub(r"\b(hypc-aws|hshell[sp])", lambda m: m.group(1).replace("-", " "), t)
@@ -255,8 +272,8 @@ BLOCKS = []  # every fenced block shown this run; block N is BLOCKS[N-1]
 def copy_block(n):
     if not BLOCKS: say("yl", "(no blocks yet)"); return
     if not 1 <= n <= len(BLOCKS): say("yl", f"(no block {n}; there are {len(BLOCKS)})"); return
-    subprocess.run(["wl-copy"], input=BLOCKS[n - 1].encode())
-    say("gr", f"(block {n} copied — paste with Ctrl+Shift+V)")
+    subprocess.run(["pbcopy" if MAC else "wl-copy"], input=BLOCKS[n - 1].encode(), check=True)
+    say("gr", f"(block {n} copied)")
 
 class Renderer:
     def __init__(self, speaker):
@@ -308,7 +325,11 @@ class Renderer:
         self.code = None; self.lang = ""; self.at_line_start = True
 
     def finish(self):
-        if self.code is not None: self._close()
+        if self.code is not None:
+            if self.pending and not self.pending.strip().startswith("```"):
+                self.code.append(self.pending)
+            self.pending = ""
+            self._close()
         if self.pending: print(self.pending, end=""); self._speak(self.pending); self.pending = ""
         self.flush_speech()
 
@@ -317,11 +338,12 @@ class Renderer:
 CONTEXT_FILE = os.path.join(DIR, "system-prompt.md")
 
 def extra_context():
-    try: return "\n\n" + open(CONTEXT_FILE).read().strip()
+    try:
+        with open(CONTEXT_FILE) as f: return "\n\n" + f.read().strip()
     except OSError: return ""
 LAST_SESSION = os.path.join(DIR, "last-session")
 RATE_FILE = os.path.join(DIR, "rate")
-PID_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "talk-claude.pid")
+PID_FILE = os.path.join(DIR, "talk-910.pid") if CODEX else os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "talk-claude.pid")
 SUBAGENT_LOG = os.path.join(DIR, "subagents.log")  # background sub-agents' tool calls
 
 def tool_label(b):
@@ -331,7 +353,11 @@ def tool_label(b):
 
 class Muted:
     """Stands in for the Speaker when a turn should be printed but not spoken."""
+    paused = threading.Event()
     def put(self, text): pass
+    def stop(self): pass
+    def speaking(self): return False
+    def toggle_pause(self): pass
 
 class Claude:
     """One `claude -p` process in stream-json mode for the whole conversation.
@@ -587,10 +613,138 @@ def title_args():
 def fmt_secs(s):
     s = int(s); return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
 
+
+class CodexVoice:
+    """Keep a Codex thread and stream its assistant messages through the voice renderer."""
+
+    def __init__(self, args):
+        self.a = args
+        self.sid = args.session
+        self.fork = args.fork
+        self.server = None
+        self.prompt = None
+        self.last = ""
+        self.activity = []
+        self.failed = False
+
+    def _ensure(self):
+        mode = (" You can edit within the workspace. Use the normal Codex approvals for actions "
+                "outside its sandbox." if self.a.full_access else READ_ONLY_RULES)
+        prompt = VOICE_BASE + mode + extra_context()
+        if self.server and prompt == self.prompt:
+            return
+        self.close()
+        self.server = AppServer(self.a.cwd, self.a.model, self.a.effort)
+        params = {"cwd": self.a.cwd, "model": self.a.model, "modelProvider": "openai",
+                  "sandbox": "workspace-write" if self.a.full_access else "read-only",
+                  "approvalPolicy": "on-request" if self.a.full_access else "never",
+                  "developerInstructions": prompt}
+        method = "thread/start"
+        if self.sid:
+            params.update(threadId=self.sid, excludeTurns=True)
+            method = "thread/fork" if self.fork else "thread/resume"
+        reply = self.server.request(method, params)
+        if reply.get("modelProvider") != "openai" or reply.get("model") != self.a.model:
+            raise CodexError("Codex did not accept the requested model and provider.")
+        self.sid = reply["thread"]["id"]
+        self.fork = False
+        self.prompt = prompt
+
+    def ask(self, text, speaker):
+        self.last = ""
+        self.failed = False
+        turn_id = None
+        renderer = Renderer(speaker)
+        streamed = set()
+        parts = []
+        first_block = len(BLOCKS)
+        try:
+            self._ensure()
+            reply = self.server.request("turn/start", {
+                "threadId": self.sid, "model": self.a.model, "effort": self.a.effort,
+                "input": [{"type": "text", "text": text, "text_elements": []}],
+            })
+            turn_id = reply["turn"]["id"]
+            self._save(text)
+            say("cy", "Codex: ", end="")
+            while True:
+                message = self.server.event()
+                method, params = message.get("method"), message.get("params", {})
+                if "id" in message:
+                    self.server.answer_request(message)
+                    continue
+                if params.get("threadId") != self.sid:
+                    continue
+                if method == "item/started" and params.get("turnId") == turn_id:
+                    item = params.get("item", {})
+                    if item.get("type") in ("commandExecution", "fileChange", "mcpToolCall", "collabAgentToolCall"):
+                        label = item.get("tool") or {"commandExecution": "Running a command", "fileChange": "Editing files"}.get(item["type"], "Agent task")
+                        self.activity = (self.activity + [label])[-15:]
+                        renderer.finish()
+                        say("dim", f"\n  [{label}]")
+                elif method == "item/agentMessage/delta" and params.get("turnId") == turn_id:
+                    streamed.add(params["itemId"])
+                    parts.append(params["delta"])
+                    renderer.feed(params["delta"])
+                elif method == "item/completed" and params.get("turnId") == turn_id:
+                    item = params.get("item", {})
+                    if item.get("type") == "agentMessage" and item["id"] not in streamed:
+                        parts.append(item["text"])
+                        renderer.feed(item["text"])
+                elif method == "turn/completed" and params["turn"]["id"] == turn_id:
+                    if params["turn"]["status"] == "failed":
+                        raise CodexError((params["turn"].get("error") or {}).get("message", "The turn failed."))
+                    break
+        except KeyboardInterrupt:
+            speaker.stop()
+            if self.server and turn_id:
+                try: self.server.request("turn/interrupt", {"threadId": self.sid, "turnId": turn_id})
+                except CodexError: self.close()
+            else:
+                self.close()
+            renderer.spk = Muted()
+            say("yl", "\n[turn interrupted]")
+        except (OSError, CodexError) as exc:
+            self.failed = True
+            speaker.stop()
+            renderer.spk = Muted()
+            say("yl", f"\n[Codex] {exc}")
+            self.close()
+        finally:
+            renderer.finish()
+            print()
+        if len(BLOCKS) > first_block:
+            names = ", ".join(f"c{i}" for i in range(first_block + 1, len(BLOCKS) + 1))
+            say("dim", f"(copy a block by typing {names} at the prompt)")
+        self.last = "".join(parts)
+        return self.last
+
+    def _save(self, text):
+        try:
+            with open(LAST_SESSION, "w") as f: f.write(f"{self.sid}\n{self.a.cwd}\n")
+            real = conversations.real_text(text)
+            if real and text != self.a.greet:
+                entry = conversations.touch(self.sid, self.a.cwd)
+                if not entry["title"]:
+                    conversations.set_title(self.sid, conversations.fallback_title(real), only_if="")
+        except OSError as exc:
+            say("dim", f"(could not save this conversation in the menu: {exc})")
+
+    def close(self):
+        if self.server:
+            self.server.close()
+            self.server = None
+
+    def show_activity(self):
+        for label in self.activity or ["No tool activity yet."]:
+            say("dim", f"  {label}")
+
 # ---------- main loop ----------
 def read_input():
     """One line, plus any lines already waiting: a multi-line paste becomes one message."""
-    lines = [sys.stdin.readline().rstrip("\n")]
+    first = sys.stdin.readline()
+    if not first: return None
+    lines = [first.rstrip("\n")]
     while stdin_ready(0.05):
         line = sys.stdin.readline()
         if not line: break
@@ -609,69 +763,90 @@ def wait_input(llm, spk):
         if want != shown:
             print("\r\033[K", end="")
             if want == "speaking": say("dim", "(speaking — p+Enter to pause, Enter to interrupt)", end="")
-            else: say("b", f"▶ Enter to talk{llm.status()}: ", end="")
+            else: say("b", ("▶ Type a message: " if llm.a.text else
+                            f"▶ Enter to talk{'' if CODEX else llm.status()}: "), end="")
             shown = want
         if stdin_ready(0.1):
             cmd = read_input()
+            if cmd is None: return "q"
             if cmd.lower() == "p" and spk.speaking(): spk.toggle_pause(); shown = None; continue
             if spk.speaking():
                 spk.stop(); llm.mute_turn(); time.sleep(0.15)
             return cmd
-        if llm.pump(spk) and llm.turn is None: shown = None  # output ended: show the prompt again
+        if not CODEX and llm.pump(spk) and llm.turn is None: shown = None  # upstream background report
 
 RESUME_GREET = "I'm back on voice. In one sentence, remind me where we left off."
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--session", help="Claude Code session ID to resume (default: start fresh)")
+    ap.add_argument("--session", help="conversation ID to resume (default: start fresh)")
     ap.add_argument("--fork", action="store_true", help="branch off the session instead of appending to it")
     ap.add_argument("--cwd", default=os.getcwd(), help="project directory (must match the session's)")
-    ap.add_argument("--model", help="Claude model override")
+    ap.add_argument("--model", default=DEFAULT_MODEL if CODEX else None, help="model override")
+    if CODEX:
+        ap.add_argument("--effort", choices=("low", "medium", "high", "xhigh"), default=DEFAULT_EFFORT,
+                        help=f"Codex reasoning effort (default: {DEFAULT_EFFORT})")
+    ap.add_argument("--text", action="store_true", help="use the keyboard without microphone or speech")
     ap.add_argument("--stt", default=os.environ.get("DICTATE_MODEL", "small.en"), help="Whisper model")
     ap.add_argument("--rate", type=float, default=float(os.environ.get("TALK_RATE", "0.9")), help="speech speed (1.0 = normal)")
     ap.add_argument("--greet", default="", help="first message to send automatically")
     ap.add_argument("--full-access", action="store_true",
-                    help="let Claude edit files, run commands and open PRs without prompts")
+                    help="allow workspace edits and commands" if CODEX else "let Claude edit files, run commands and open PRs without prompts")
     ap.add_argument("--resume-last", action="store_true", help="continue the previous voice session")
     ap.add_argument("--new", action="store_true", help="start a new conversation without showing the menu")
     a = ap.parse_args()
     title = ""
     if a.resume_last:
         if not os.path.exists(LAST_SESSION): sys.exit("no previous voice session saved")
-        sid, cwd = open(LAST_SESSION).read().split("\n")[:2]
+        with open(LAST_SESSION) as previous:
+            sid, cwd = previous.read().split("\n")[:2]
         a.session, a.cwd, a.fork, a.greet = sid, cwd, False, a.greet and RESUME_GREET
     elif not (a.session or a.new) and sys.stdin.isatty():
         # No session asked for: pick one from the menu, before the slow model loading.
-        try: conversations.seed(LAST_SESSION)
-        except OSError: pass
-        choice = conversations.menu()
+        if not CODEX:
+            try: conversations.seed(LAST_SESSION)
+            except OSError: pass
+        choice = conversations.menu(index_only=CODEX)
         if not choice: return
         if choice[0] == "open":
             e = choice[1]; title = e.get("title", "")
             if not os.path.isdir(e["cwd"]): sys.exit(f"the project folder of that conversation is gone: {e['cwd']}")
             a.session, a.cwd, a.fork, a.greet = e["sid"], e["cwd"], False, RESUME_GREET
 
-    say("dim", f"Loading Whisper ({a.stt}) and Piper voice…")
-    stt = load_stt(a.stt); spk = Speaker(VOICE, a.rate); llm = Claude(a)
-    atexit.register(lambda: llm.p and llm.p.terminate())  # never leave claude behind
+    a.cwd = os.path.abspath(os.path.expanduser(a.cwd))
+    if not os.path.isdir(a.cwd): ap.error(f"project folder not found: {a.cwd}")
+    if a.fork and not a.session: ap.error("--fork needs --session")
+    if not sys.stdin.isatty(): a.text = True
+
+    if a.text:
+        stt, spk = None, Muted()
+    else:
+        say("dim", f"Loading Whisper ({a.stt}) and Piper voice…")
+        stt, spk = load_stt(a.stt), Speaker(VOICE, a.rate)
+    llm = CodexVoice(a) if CODEX else Claude(a)
+    close = llm.close if CODEX else lambda: llm.close(wait=0)
+    atexit.register(close)
     # Ctrl+\ pauses/resumes speech at any moment, even while Claude is still answering.
     signal.signal(signal.SIGQUIT, lambda *_: spk.toggle_pause())
     # SIGUSR1 does the same, so a desktop hotkey (talk-pause) works from any window.
     signal.signal(signal.SIGUSR1, lambda *_: spk.toggle_pause())
-    with open(PID_FILE, "w") as f: f.write(str(os.getpid()))
-    say("dim", f"Vertex: {VERTEX_PROJECT} · {VERTEX_REGION}" if VERTEX_PROJECT else "Model backend: claude's own config")
-    if a.full_access: say("yl", "FULL ACCESS: Claude can edit files, run commands, push and open PRs (it confirms out loud first for irreversible steps). Ctrl+C cancels a turn.")
+    if not a.text:
+        with open(PID_FILE, "w") as f: f.write(str(os.getpid()))
+        atexit.register(clear_pid)
+    if CODEX: say("dim", f"Codex via ChatGPT · {a.model} · {a.effort} reasoning")
+    else: say("dim", f"Vertex: {VERTEX_PROJECT} · {VERTEX_REGION}" if VERTEX_PROJECT else "Model backend: claude's own config")
+    if a.full_access: say("dim", "Workspace editing enabled. Ctrl+C cancels a turn." if CODEX else "FULL ACCESS: Claude can edit files, run commands, push and open PRs. Ctrl+C cancels a turn.")
     else: say("dim", "Read-only mode (add --full-access to allow changes).")
     if title: say("b", f"Continuing: {title}")
     say("gr", f"Ready. Session: {a.session or 'new'}{' (forked)' if a.fork else ''} · cwd {a.cwd}")
-    say("dim", "Enter = talk · Ctrl+\\ or p = pause/resume speech · Enter while speaking = interrupt · Ctrl+C = cancel a turn · cN = copy block N · a = background tasks · t = type · r = repeat · q = quit\n")
+    say("dim", "Enter = talk · Ctrl+\\ or p = pause/resume speech · Enter while speaking = interrupt · Ctrl+C = cancel a turn · cN = copy block N · a = tool activity · t = type · r = repeat · q = quit\n")
     if a.greet: llm.ask(a.greet, spk)
     quitting = False
 
     while True:
         cmd = wait_input(llm, spk)
         if cmd.lower() in ("q", "quit", "exit"):
-            if llm.tasks and not quitting:
+            if not CODEX and llm.tasks and not quitting:
                 say("yl", f"({len(llm.tasks)} background task(s) still running; quitting stops them. q again to quit.)")
                 quitting = True; continue
             break
@@ -687,6 +862,8 @@ def main():
             say("b", "You (type): ", end=""); text = read_input()
         elif cmd:
             text = cmd  # typed straight at the prompt
+        elif a.text:
+            continue
         else:
             wav, paste = record_until_enter()
             text = transcribe(stt, wav)
@@ -697,8 +874,21 @@ def main():
         say("gr", f"You: {text}")
         llm.ask(text, spk)
 
-    spk.stop(); llm.close(wait=0); say("dim", f"Bye. Resume this conversation in text with:  cd {a.cwd} && claude --resume {llm.sid}")
+    spk.stop(); close()
+    if llm.sid:
+        resume = f"codex resume {llm.sid}" if CODEX else f"claude --resume {llm.sid}"
+        say("dim", f"Resume in text with: cd {shlex.quote(a.cwd)} && {resume}")
+    return int(CODEX and llm.failed)
+
+
+def clear_pid():
+    try:
+        with open(PID_FILE) as f:
+            if f.read() != str(os.getpid()): return
+        os.remove(PID_FILE)
+    except OSError:
+        pass
 
 if __name__ == "__main__":
-    try: main()
+    try: sys.exit(main())
     except KeyboardInterrupt: print()
