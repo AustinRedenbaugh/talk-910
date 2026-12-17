@@ -56,7 +56,41 @@ There are two ways to run it:
    ```
 
    The first run downloads the Whisper `small.en` model (about 500 MB), so give it a
-   minute. Then press **Enter**, talk, and press **Enter** again.
+   minute. Pick **New conversation** in the menu, then press **Enter**, talk, and press
+   **Enter** again.
+
+## Your conversations
+
+Started without a session option, `talk-claude` and `talk-hyp` first show your voice
+conversations, pinned ones first, then the most recently active:
+
+```
+Voice conversations
+
+▶   +  New conversation
+    1 ★ Hype 2 gateway alert thread                   2h ago  hypershell-gitops
+    2   Logging operator and Calico                yesterday  hypershell-gitops
+    3   Planning a Yosemite camping trip              Dec 15  notes
+
+↑↓/number select · Enter open · n new · p pin · a archive · v archived · r rename · d delete · q quit
+```
+
+| Key (in the menu) | What it does |
+|---|---|
+| **↑ ↓** or a number, then **Enter** | Continue that conversation; Claude reminds you in one sentence where you left off |
+| **Enter** on the top row, or `n` | Start a new conversation |
+| `p` | Pin or unpin |
+| `a` | Archive (hidden from the list) or, in the archived view, unarchive |
+| `v` | Show archived conversations, or go back |
+| `r` | Rename |
+| `d` | Delete, after a `y`: the list entry, the Claude Code transcript (`~/.claude/projects/<project>/<id>.jsonl`) and its sub-agent folder |
+| `q`, **Esc** | Quit |
+
+A new conversation joins the list once you have said something, with a short title that
+Claude Haiku writes in the background from your first message (until then, its first
+words). The list is `~/.local/share/dictate/conversations.json`.
+`--new` starts a new conversation without the menu, as do `--session` and `--resume-last`,
+so scripts keep working.
 
 ## Controls
 
@@ -72,7 +106,7 @@ There are two ways to run it:
 | `a` + Enter | Show background tasks and their sub-agents' latest tool calls |
 | `q` + Enter | Quit; prints a `claude --resume <id>` command to continue in text |
 
-`talk-claude --resume-last` picks up the previous voice conversation.
+`talk-claude --resume-last` picks up the previous voice conversation without the menu.
 
 ### Background sub-agents
 
@@ -142,7 +176,7 @@ wrong. The agent may update it itself when you correct it. The installer starts 
 | `TALK_VERTEX_PROJECT` | unset | Pin a Vertex AI project for every call, overriding `~/.claude/settings.json` |
 | `TALK_VERTEX_REGION` | `global` | Vertex region, used with `TALK_VERTEX_PROJECT` |
 | `TALK_GCP_CREDENTIALS` | unset | Service-account JSON for Vertex |
-| `TALK_DATA_DIR` | `~/.local/share/dictate` | venv, voices, standing context, last session |
+| `TALK_DATA_DIR` | `~/.local/share/dictate` | venv, voices, standing context, conversation list |
 | `HYPERSHELL_GITOPS` | `~/Documents/GitHub/hypershell-gitops` | Where `talk-hyp` starts |
 | `TALK_HYP_SESSION` | unset | Session for `talk-hyp` to fork, so it inherits that conversation's context |
 

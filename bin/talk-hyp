@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # HyperShell voice agent: full Claude Code abilities, started in hypershell-gitops with the
 # hypershell source repo alongside it.
-#   talk-hyp                new voice session
+#   talk-hyp                menu of your voice conversations (continue one or start new)
+#   talk-hyp --new          new voice session, no menu
 #   talk-hyp --resume-last  continue the previous voice session
 #   TALK_HYP_SESSION=<id> talk-hyp   branch off an existing Claude Code session (fork, it is left untouched)
 GITOPS="${HYPERSHELL_GITOPS:-$HOME/Documents/GitHub/hypershell-gitops}"
