@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Voice chat with Claude Code. See: talk-claude --help
+DATA="${TALK_DATA_DIR:-$HOME/.local/share/dictate}"
+REPO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+exec "$DATA/.venv/bin/python" "$REPO/talk.py" "$@"

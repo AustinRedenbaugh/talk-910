@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+voices/
+*.bak
+system-prompt.md
+last-session
+rate
+relay/

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Pause or resume the voice of a running talk-claude / talk-hyp (bound to a desktop hotkey).
+PID_FILE="${XDG_RUNTIME_DIR:-/tmp}/talk-claude.pid"
+[[ -f "$PID_FILE" ]] && kill -USR1 "$(cat "$PID_FILE")" 2>/dev/null

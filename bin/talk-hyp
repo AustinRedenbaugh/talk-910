@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# HyperShell voice agent: full Claude Code abilities, started in hypershell-gitops with the
+# hypershell source repo alongside it.
+#   talk-hyp                new voice session
+#   talk-hyp --resume-last  continue the previous voice session
+#   TALK_HYP_SESSION=<id> talk-hyp   branch off an existing Claude Code session (fork, it is left untouched)
+GITOPS="${HYPERSHELL_GITOPS:-$HOME/Documents/GitHub/hypershell-gitops}"
+cd "${TALK_HYP_CWD:-$GITOPS}" || { echo "hypershell-gitops not found at $GITOPS (set HYPERSHELL_GITOPS)" >&2; exit 1; }
+args=(--full-access)
+[[ -n "$TALK_HYP_SESSION" ]] && args+=(--session "$TALK_HYP_SESSION" --fork)
+exec talk-claude "${args[@]}" \
+  --greet "I'm now talking to you by voice about HyperShell, and you have full access to act. In two or three sentences, say hello and offer to walk me through the hubs and spoke clusters in hypershell-gitops, or the hypershell code, or to work on something." "$@"
