@@ -1,8 +1,8 @@
 # talk-910
 
-Talk with Codex from a terminal. Whisper transcribes locally, Codex streams its
-answer using your ChatGPT login, and Piper reads it back locally. Commands and
-links can stay on screen in numbered blocks. Use `c1` to copy block 1.
+Talk with Codex using a local microphone and speaker. Whisper transcribes your
+speech and Piper reads the answer back, both on your machine. Commands and links
+can stay on screen in numbered blocks. Use `c1` to copy block 1.
 
 ## Run with Codex
 
@@ -17,17 +17,40 @@ cd talk-910
 talk-910
 ```
 
-The defaults are `gpt-6.2-sol` and high reasoning effort. Set `--model` or
-`--effort` on `talk-910` for a particular session. The app uses Codex's workspace
-sandbox and shows its approval prompts in the terminal. It inherits the MCP
-servers configured in your Codex installation. [Codex App Server](https://developers.openai.com/codex/app-server/)
+## Desktop voice mode (default)
 
-Press Enter to start recording and again to send. The menu can resume, pin,
-rename or archive conversations. `talk-910 --resume-last` bypasses the menu,
-`talk-910 --text` skips audio, and `talk-910-pause` toggles speech from another
-terminal or a hotkey. `a` shows recent tool activity. The Codex integration
-streams an active turn and keeps its thread. Claude's asynchronous background-task
-announcements apply to the original Claude launchers below.
+The installer registers the `talk_910_voice` MCP server with Codex. `talk-910`
+opens a regular ChatGPT Desktop Codex chat with a prepared pairing message.
+Send that message once, then return to the voice terminal. Select your preferred
+model and reasoning in the normal Desktop picker (the app suggests GPT-6.2 Sol,
+High). To pair with any existing Desktop chat, use `talk-910 --attach` and copy
+the pairing prompt into that chat.
+
+The Desktop agent listens to your messages and calls a local speech tool to
+respond. It still owns the usual browser, computer-use, MCP, file, coding and
+approval capabilities. Use Desktop for native approvals, reviewing work, and
+chat history. The local channel only carries voice messages and replies and
+exists while the terminal is running. Press `q` to end the voice conversation.
+No additional microphone or browser permissions are granted by the voice tool.
+
+The prepared message uses the official [Desktop chat deep link](https://learn.chatgpt.com/docs/app/commands#deep-links).
+
+## Stand-alone terminal mode
+
+Run `talk-910 --terminal` when you want the direct app-server streaming UI.
+Its defaults are `gpt-6.2-sol` and high reasoning effort, and `--model` or
+`--effort` can override them. It uses Codex's workspace sandbox and shows
+approval prompts in the terminal. First-party computer and browser access
+depend on the Desktop host. [Codex App Server](https://developers.openai.com/codex/app-server/)
+
+## Voice controls
+
+Press Enter to start recording and again to send. Type `t` to enter a message
+with the keyboard. `talk-910 --text` skips audio and `talk-910-pause` toggles
+speech from another terminal or a hotkey. In Desktop mode, `a` directs you to
+live activity in the chat. In terminal mode, `a` shows recent tool activity;
+the menu can resume, pin, rename or archive its conversations, and
+`talk-910 --terminal --resume-last` bypasses the menu.
 
 Piper is downloaded at install. Whisper downloads its model on first use. On
 macOS, the terminal that launches the app needs Microphone access in System

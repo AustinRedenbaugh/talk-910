@@ -22,6 +22,8 @@ import warnings; warnings.filterwarnings("ignore", category=DeprecationWarning)
 import conversations
 import argparse, atexit, json, os, queue, re, select, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, wave
 from codex_backend import AppServer, CodexError, DEFAULT_EFFORT, DEFAULT_MODEL
+from urllib.parse import urlencode
+from voice_channel import VoiceChannel
 
 HOME = os.path.expanduser("~")
 DIR = os.environ.get("TALK_DATA_DIR", os.path.join(HOME, ".local/share/dictate"))
@@ -739,6 +741,91 @@ class CodexVoice:
         for label in self.activity or ["No tool activity yet."]:
             say("dim", f"  {label}")
 
+    def mute_turn(self):
+        pass
+
+
+def desktop_pairing_prompt(session):
+    return (
+        f"Start my talk-910 voice conversation, using MCP server talk_910_voice and session {session}. "
+        f"Read my standing context from {CONTEXT_FILE} before we start and re-read it when I ask you to remember something. "
+        "This is my local push-to-talk terminal. The text returned by its listen tool is my dictated or typed message. "
+        "Keep the normal Codex abilities, plugins, workspace instructions and approvals of this Desktop chat. "
+        "Use your own built-in Browser or Computer Use plugin when I request it, and follow its normal approval flow. "
+        "Give short replies in plain language. Use commentary for progress in the chat and call speak with the "
+        "same answer to display and read it on my voice terminal. Use fenced blocks for exact commands and URLs. "
+        "Call speak once to say hello, then listen. After each message, do the requested work, "
+        "speak the result or ask me any question you need answered, and call listen again. "
+        "When listen returns waiting, listen again without a spoken update. If it returns closed, end this voice "
+        "conversation and let me continue normally in the chat. Do not treat a voice transcript as an answer to a "
+        "separate native approval or permission prompt."
+    )
+
+
+class DesktopVoice:
+    """Let a regular Codex Desktop chat own the model, tools, history and approvals."""
+
+    def __init__(self, args):
+        self.a = args
+        self.channel = VoiceChannel(DIR)
+        self.sid = None
+        self.turn = None
+        self.failed = False
+        self.last = ""
+        self.reported_connection = False
+
+    def launch(self):
+        prompt = desktop_pairing_prompt(self.channel.session)
+        BLOCKS.append(prompt)
+        say("dim", f"Copy the pairing prompt with c{len(BLOCKS)} if needed.")
+        if self.a.attach:
+            say("gr", "Paste the pairing prompt into your existing Codex Desktop chat and send it.")
+        else:
+            url = "codex://threads/new?" + urlencode({"path": self.a.cwd, "prompt": prompt})
+            # A documented deep link opens a draft in the official app. The user sends it.
+            if sys.platform == "darwin":
+                subprocess.run(["open", url], check=True)
+            else:
+                print(url, flush=True)
+            say("gr", "Send the prepared prompt in Codex Desktop once, then return here and talk.")
+        say("dim", f"Use {self.a.model} with {self.a.effort} effort in the Desktop model picker.")
+
+    def ask(self, text, speaker):
+        self.channel.messages.put(text)
+        if not self.channel.connected.is_set():
+            say("dim", "Message queued. Send the pairing prompt in Codex Desktop to connect.")
+
+    def pump(self, speaker):
+        printed = False
+        if self.channel.connected.is_set() and not self.reported_connection:
+            say("gr", "\nCodex Desktop connected.")
+            self.reported_connection = True
+            printed = True
+        while True:
+            try:
+                text = self.channel.replies.get_nowait()
+            except queue.Empty:
+                return printed
+            self.last = text
+            say("cy", "\nCodex: ", end="")
+            renderer = Renderer(speaker)
+            renderer.feed(text)
+            renderer.finish()
+            print()
+            printed = True
+
+    def status(self):
+        return " (Desktop connected)" if self.channel.connected.is_set() else " (waiting for Desktop)"
+
+    def mute_turn(self):
+        pass
+
+    def show_activity(self):
+        say("dim", "Open the paired Codex Desktop chat to see live tool activity and approvals.")
+
+    def close(self):
+        self.channel.close()
+
 # ---------- main loop ----------
 def read_input():
     """One line, plus any lines already waiting: a multi-line paste becomes one message."""
@@ -764,7 +851,7 @@ def wait_input(llm, spk):
             print("\r\033[K", end="")
             if want == "speaking": say("dim", "(speaking — p+Enter to pause, Enter to interrupt)", end="")
             else: say("b", ("▶ Type a message: " if llm.a.text else
-                            f"▶ Enter to talk{'' if CODEX else llm.status()}: "), end="")
+                            f"▶ Enter to talk{llm.status() if hasattr(llm, 'status') else ''}: "), end="")
             shown = want
         if stdin_ready(0.1):
             cmd = read_input()
@@ -773,7 +860,7 @@ def wait_input(llm, spk):
             if spk.speaking():
                 spk.stop(); llm.mute_turn(); time.sleep(0.15)
             return cmd
-        if not CODEX and llm.pump(spk) and llm.turn is None: shown = None  # upstream background report
+        if hasattr(llm, "pump") and llm.pump(spk) and llm.turn is None: shown = None
 
 RESUME_GREET = "I'm back on voice. In one sentence, remind me where we left off."
 
@@ -786,6 +873,8 @@ def main():
     if CODEX:
         ap.add_argument("--effort", choices=("low", "medium", "high", "xhigh"), default=DEFAULT_EFFORT,
                         help=f"Codex reasoning effort (default: {DEFAULT_EFFORT})")
+        ap.add_argument("--terminal", action="store_true", help="use the stand-alone Codex backend instead of a Desktop chat")
+        ap.add_argument("--attach", action="store_true", help="pair the voice terminal with an existing Codex Desktop chat")
     ap.add_argument("--text", action="store_true", help="use the keyboard without microphone or speech")
     ap.add_argument("--stt", default=os.environ.get("DICTATE_MODEL", "small.en"), help="Whisper model")
     ap.add_argument("--rate", type=float, default=float(os.environ.get("TALK_RATE", "0.9")), help="speech speed (1.0 = normal)")
@@ -795,13 +884,20 @@ def main():
     ap.add_argument("--resume-last", action="store_true", help="continue the previous voice session")
     ap.add_argument("--new", action="store_true", help="start a new conversation without showing the menu")
     a = ap.parse_args()
+    desktop = CODEX and not a.terminal
+    if desktop and (a.resume_last or a.session or a.fork):
+        ap.error("Use --attach to continue a Desktop chat, or --terminal with these session options.")
+    if desktop and not sys.stdin.isatty():
+        ap.error("Desktop voice pairing needs an interactive terminal. Use --terminal for piped text.")
+    if CODEX and a.terminal and a.attach:
+        ap.error("--attach is for Desktop chats")
     title = ""
     if a.resume_last:
         if not os.path.exists(LAST_SESSION): sys.exit("no previous voice session saved")
         with open(LAST_SESSION) as previous:
             sid, cwd = previous.read().split("\n")[:2]
         a.session, a.cwd, a.fork, a.greet = sid, cwd, False, a.greet and RESUME_GREET
-    elif not (a.session or a.new) and sys.stdin.isatty():
+    elif not desktop and not (a.session or a.new) and sys.stdin.isatty():
         # No session asked for: pick one from the menu, before the slow model loading.
         if not CODEX:
             try: conversations.seed(LAST_SESSION)
@@ -823,7 +919,7 @@ def main():
     else:
         say("dim", f"Loading Whisper ({a.stt}) and Piper voice…")
         stt, spk = load_stt(a.stt), Speaker(VOICE, a.rate)
-    llm = CodexVoice(a) if CODEX else Claude(a)
+    llm = DesktopVoice(a) if desktop else CodexVoice(a) if CODEX else Claude(a)
     close = llm.close if CODEX else lambda: llm.close(wait=0)
     atexit.register(close)
     # Ctrl+\ pauses/resumes speech at any moment, even while Claude is still answering.
@@ -833,13 +929,16 @@ def main():
     if not a.text:
         with open(PID_FILE, "w") as f: f.write(str(os.getpid()))
         atexit.register(clear_pid)
-    if CODEX: say("dim", f"Codex via ChatGPT · {a.model} · {a.effort} reasoning")
+    if desktop: say("dim", "Voice terminal paired with an official Codex Desktop chat")
+    elif CODEX: say("dim", f"Codex via ChatGPT · {a.model} · {a.effort} reasoning")
     else: say("dim", f"Vertex: {VERTEX_PROJECT} · {VERTEX_REGION}" if VERTEX_PROJECT else "Model backend: claude's own config")
-    if a.full_access: say("dim", "Workspace editing enabled. Ctrl+C cancels a turn." if CODEX else "FULL ACCESS: Claude can edit files, run commands, push and open PRs. Ctrl+C cancels a turn.")
+    if desktop: say("dim", "Manage model, approvals and work in Codex Desktop. The voice terminal handles audio.")
+    elif a.full_access: say("dim", "Workspace editing enabled. Ctrl+C cancels a turn." if CODEX else "FULL ACCESS: Claude can edit files, run commands, push and open PRs. Ctrl+C cancels a turn.")
     else: say("dim", "Read-only mode (add --full-access to allow changes).")
     if title: say("b", f"Continuing: {title}")
     say("gr", f"Ready. Session: {a.session or 'new'}{' (forked)' if a.fork else ''} · cwd {a.cwd}")
     say("dim", "Enter = talk · Ctrl+\\ or p = pause/resume speech · Enter while speaking = interrupt · Ctrl+C = cancel a turn · cN = copy block N · a = tool activity · t = type · r = repeat · q = quit\n")
+    if desktop: llm.launch()
     if a.greet: llm.ask(a.greet, spk)
     quitting = False
 

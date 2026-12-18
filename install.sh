@@ -8,11 +8,13 @@ if [[ ${1:-} == --codex ]]; then
   COMMANDS=(talk-910 talk-910-pause)
   DEPS=(codex)
   PROMPT=system-prompt.codex.example.md
+  REQUIREMENTS=requirements-codex.txt
 else
   DATA="${TALK_DATA_DIR:-$HOME/.local/share/dictate}"
   COMMANDS=(talk-claude talk-hyp talk-pause)
   DEPS=(claude)
   PROMPT=system-prompt.example.md
+  REQUIREMENTS=requirements.txt
 fi
 if [[ $(uname -s) == Darwin ]]; then DEPS+=(ffmpeg afplay pbcopy)
 else DEPS+=(pw-record pw-play wl-copy)
@@ -26,7 +28,7 @@ for c in "${DEPS[@]}"; do
 done
 
 [[ -x "$DATA/.venv/bin/python" ]] || python3 -m venv "$DATA/.venv"
-"$DATA/.venv/bin/pip" install -q -r "$REPO/requirements.txt"
+"$DATA/.venv/bin/pip" install -q -r "$REPO/$REQUIREMENTS"
 
 if [[ ! -f "$DATA/voices/$VOICE.onnx" || ! -f "$DATA/voices/$VOICE.onnx.json" ]]; then
   (
@@ -43,6 +45,11 @@ fi
 if [[ ${COMMANDS[0]} == talk-910 && $# -gt 0 ]]; then
   WORKSPACE=$(cd "$1" && pwd)
   printf '%s\n' "$WORKSPACE" > "$DATA/workspace"
+fi
+
+if [[ ${COMMANDS[0]} == talk-910 ]]; then
+  codex mcp add talk_910_voice --env "TALK_910_DATA_DIR=$DATA" -- \
+    "$DATA/.venv/bin/python" "$REPO/voice_mcp.py"
 fi
 
 for b in "${COMMANDS[@]}"; do ln -sf "$REPO/bin/$b" "$HOME/.local/bin/$b"; done
